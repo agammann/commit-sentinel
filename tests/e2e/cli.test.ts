@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { execFile } from 'node:child_process';
-import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import { runCli, runNode } from '../helpers/spawn.ts';
 import { gitEnv } from '../helpers/git-env.ts';
 import { commitFileIn, createFixtureRepo } from '../helpers/fixture-repo.ts';
+import { agentWarnConfigSource } from '../fixtures/configs.ts';
 import { INDEX_URL } from '../helpers/index-url.ts';
 
 const execFileAsync = promisify(execFile);
@@ -33,6 +34,45 @@ describe('CLI e2e', () => {
     assert.match(result.stdout, /--message/);
     assert.match(result.stdout, /--range/);
     assert.match(result.stdout, /--base/);
+    assert.match(result.stdout, /--max-warnings/);
+    assert.match(result.stdout, /--quiet/);
+  });
+
+  it('exits 1 for an invalid --max-warnings value', async () => {
+    const result = await runCli(['--message', 'feat: add login', '--max-warnings', 'abc']);
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /Option --max-warnings requires a non-negative integer, got: "abc"\./);
+  });
+
+  it('exits 2 with a threshold line when warnings exceed --max-warnings', async () => {
+    const configPath = join(dir, 'agent-warn.config.ts');
+    await writeFile(configPath, agentWarnConfigSource());
+
+    const message = 'feat: add login\n\nCo-Authored-By: Claude <noreply@anthropic.com>';
+    const result = await runCli(['--message', message, '--config', configPath, '--max-warnings', '0']);
+    assert.equal(result.exitCode, 2);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /Found 1 warning\(s\), exceeds --max-warnings limit of 0\./);
+  });
+
+  it('--quiet prints nothing for a valid message', async () => {
+    const result = await runCli(['--message', 'feat: add login', '--quiet']);
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr, '');
+  });
+
+  it('--quiet with --json still prints the full report', async () => {
+    const configPath = join(dir, 'agent-warn.config.ts');
+    await writeFile(configPath, agentWarnConfigSource());
+
+    const message = 'feat: add login\n\nCo-Authored-By: Claude <noreply@anthropic.com>';
+    const result = await runCli(['--message', message, '--config', configPath, '--quiet', '--json']);
+    assert.equal(result.exitCode, 0);
+    const parsed = JSON.parse(result.stdout);
+    assert.equal(parsed.valid, true);
+    assert.equal(parsed.warningCount, 1);
   });
 
   it('exits 0 with --version', async () => {
@@ -665,5 +705,38 @@ describe('CLI e2e max-commits range rule', () => {
     assert.equal(result.exitCode, 1);
     assert.equal(result.stdout, '');
     assert.match(result.stderr, /Option --base requires a non-empty value\./);
+  });
+});
+
+describe('CLI e2e monorepo config walking', () => {
+  let dir: string;
+  let previousCwd: string;
+
+  beforeEach(async () => {
+    previousCwd = process.cwd();
+    dir = await createFixtureRepo('commit-sentinel-e2e-walk-', ['chore: seed']);
+    await writeFile(
+      join(dir, 'commit-sentinel.config.ts'),
+      `export default { extends: 'strict', rules: { 'subject-max-length': ['error', { max: 5 }] } };`,
+    );
+    await mkdir(join(dir, 'packages', 'app'), { recursive: true });
+    process.chdir(join(dir, 'packages', 'app'));
+  });
+
+  afterEach(async () => {
+    process.chdir(previousCwd);
+    // Guard: beforeEach may throw before `dir` is assigned.
+    if (dir) await rm(dir, { recursive: true, force: true });
+  });
+
+  it('finds the repo-root config from a nested package directory without --config', async () => {
+    const result = await runCli(['--message', 'feat: this subject is longer than five chars']);
+    assert.equal(result.exitCode, 2);
+    assert.match(result.stderr, /\[subject-max-length\]/);
+  });
+
+  it('passes a short subject against the walked-up config', async () => {
+    const result = await runCli(['--message', 'feat: ok']);
+    assert.equal(result.exitCode, 0);
   });
 });
